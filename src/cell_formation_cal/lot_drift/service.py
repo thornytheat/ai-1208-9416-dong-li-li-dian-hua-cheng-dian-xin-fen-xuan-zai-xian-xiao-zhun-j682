@@ -134,6 +134,20 @@ class LotDriftDetector:
         win.append((features.cell_id, features.z_ir, features.z_ocv, features.z_cap))
         return self.assess_lot(features.lot_id)
 
+    def load_round_window(
+        self,
+        round_key: str,
+        rows: list[tuple[str, float, float, float]],
+    ) -> LotDriftAssessment:
+        """Load a complete round's feature rows and assess drift exactly once.
+
+        Round settlement is a pure function of the full same-round evidence set, so the
+        window is not bounded by the streaming ``window_size`` and the PSI/JS metrics are
+        computed a single time instead of after every append.
+        """
+        self._windows[round_key] = deque(rows)
+        return self.assess_lot(round_key)
+
     def _compute_channel_metric(self, channel_name: str, values: list[float]) -> ChannelDriftMetric:
         n = len(values)
         if n == 0:

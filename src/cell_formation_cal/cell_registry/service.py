@@ -127,8 +127,90 @@ class CellRegistryStore:
                     detail_json TEXT NOT NULL,
                     created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS round_meta (
+                    lot_id TEXT NOT NULL,
+                    round_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    finalize_count INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (lot_id, round_id)
+                );
+                CREATE TABLE IF NOT EXISTS round_ledger (
+                    ingest_key TEXT PRIMARY KEY,
+                    lot_id TEXT NOT NULL,
+                    round_id TEXT NOT NULL,
+                    cell_id TEXT NOT NULL,
+                    sequence_no INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    is_current INTEGER NOT NULL DEFAULT 1,
+                    quality_status TEXT NOT NULL,
+                    canonical_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_round_ledger_scope
+                    ON round_ledger(lot_id, round_id, cell_id, is_current);
+                CREATE INDEX IF NOT EXISTS idx_round_ledger_round
+                    ON round_ledger(lot_id, round_id, is_current);
+                CREATE TABLE IF NOT EXISTS round_grade_revisions (
+                    revision_key TEXT PRIMARY KEY,
+                    lot_id TEXT NOT NULL,
+                    round_id TEXT NOT NULL,
+                    cell_id TEXT NOT NULL,
+                    sequence_no INTEGER NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    baseline_version INTEGER NOT NULL,
+                    grade TEXT NOT NULL,
+                    release_state TEXT NOT NULL,
+                    is_effective INTEGER NOT NULL DEFAULT 1,
+                    supersedes_key TEXT,
+                    revoke_reason TEXT,
+                    confidence REAL NOT NULL,
+                    top_probability REAL NOT NULL,
+                    drift_level TEXT NOT NULL,
+                    is_ood INTEGER NOT NULL,
+                    tail_preserved INTEGER NOT NULL,
+                    reason_codes_json TEXT NOT NULL,
+                    evidence_hash TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_round_grades_cell
+                    ON round_grade_revisions(lot_id, cell_id, is_effective);
+                CREATE INDEX IF NOT EXISTS idx_round_grades_round
+                    ON round_grade_revisions(lot_id, round_id, is_effective);
+                CREATE TABLE IF NOT EXISTS round_calibration_counts (
+                    lot_id TEXT NOT NULL,
+                    round_id TEXT NOT NULL,
+                    valid_count INTEGER NOT NULL,
+                    record_count INTEGER NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (lot_id, round_id)
+                );
+                CREATE TABLE IF NOT EXISTS telemetry_processed (
+                    dedup_key TEXT PRIMARY KEY,
+                    lot_id TEXT NOT NULL,
+                    cell_id TEXT NOT NULL,
+                    sequence_no INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    retracted INTEGER NOT NULL DEFAULT 0,
+                    canonical_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_telemetry_processed_lot
+                    ON telemetry_processed(lot_id);
                 """
             )
+            for column, declaration in (
+                ("round_id", "TEXT"),
+                ("round_revision", "INTEGER NOT NULL DEFAULT 1"),
+                ("grade_state", "TEXT NOT NULL DEFAULT 'ACTIVE'"),
+            ):
+                try:
+                    cur.execute(f"ALTER TABLE decisions ADD COLUMN {column} {declaration}")
+                except sqlite3.OperationalError:
+                    # Column already present on an existing database.
+                    pass
             existing = cur.execute("SELECT COUNT(*) AS cnt FROM baselines").fetchone()
             if existing["cnt"] == 0:
                 cur.execute(
@@ -353,6 +435,7 @@ class CellRegistryStore:
                 ).fetchall()
             result: list[dict[str, object]] = []
             for r in rows:
+                row_keys = set(r.keys())
                 result.append(
                     {
                         "decision_key": str(r["decision_key"]),
@@ -369,6 +452,9 @@ class CellRegistryStore:
                         "tail_preserved": bool(r["tail_preserved"]),
                         "invalidated": bool(r["invalidated"]),
                         "reason_codes": json.loads(str(r["reason_codes_json"])),
+                        "round_id": str(r["round_id"]) if "round_id" in row_keys and r["round_id"] is not None else None,
+                        "round_revision": int(r["round_revision"]) if "round_revision" in row_keys and r["round_revision"] is not None else 1,
+                        "grade_state": str(r["grade_state"]) if "grade_state" in row_keys and r["grade_state"] is not None else "ACTIVE",
                     }
                 )
             return result
@@ -402,6 +488,598 @@ class CellRegistryStore:
         with self._lock:
             row = self._conn.execute("SELECT payload_json FROM drift_snapshots WHERE lot_id = ?", (lot_id,)).fetchone()
             return json.loads(str(row["payload_json"])) if row is not None else None
+
+    # ------------------------------------------------------------------
+    # Round-scoped supplement ledger and grade revisions
+    # ------------------------------------------------------------------
+
+    def round_ledger_existing_keys(self, keys: list[str]) -> set[str]:
+        """Return the subset of delivery idempotency keys already persisted."""
+        if not keys:
+            return set()
+        with self._lock:
+            placeholders = ",".join("?" for _ in keys)
+            rows = self._conn.execute(
+                f"SELECT ingest_key FROM round_ledger WHERE ingest_key IN ({placeholders})",
+                list(keys),
+            ).fetchall()
+            return {str(r["ingest_key"]) for r in rows}
+
+    def round_ledger_max_revision(self, lot_id: str, round_id: str, cell_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(revision), 0) AS rev FROM round_ledger "
+                "WHERE lot_id = ? AND round_id = ? AND cell_id = ?",
+                (lot_id, round_id, cell_id),
+            ).fetchone()
+            return int(row["rev"])
+
+    def round_insert_ledger_batch(
+        self,
+        rows: list[dict[str, Any]],
+        supersede_cells: list[tuple[str, str, str]],
+    ) -> None:
+        """Atomically supersede prior current readings and insert new ledger rows."""
+        if not rows:
+            return
+        with self._lock:
+            cur = self._conn.cursor()
+            for lot_id, round_id, cell_id in supersede_cells:
+                cur.execute(
+                    "UPDATE round_ledger SET is_current = 0 "
+                    "WHERE lot_id = ? AND round_id = ? AND cell_id = ? AND is_current = 1",
+                    (lot_id, round_id, cell_id),
+                )
+            cur.executemany(
+                """
+                INSERT INTO round_ledger(
+                    ingest_key, lot_id, round_id, cell_id, sequence_no, content_hash,
+                    revision, is_current, quality_status, canonical_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        str(r["ingest_key"]),
+                        str(r["lot_id"]),
+                        str(r["round_id"]),
+                        str(r["cell_id"]),
+                        int(r["sequence_no"]),
+                        str(r["content_hash"]),
+                        int(r["revision"]),
+                        int(r.get("is_current", 1)),
+                        str(r["quality_status"]),
+                        str(r["canonical_json"]),
+                        float(r["created_at"]),
+                    )
+                    for r in rows
+                ],
+            )
+            self._conn.commit()
+
+    def round_list_current_ledger(self) -> list[dict[str, Any]]:
+        """Return every current authoritative ledger row in insertion order (for restart recovery)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM round_ledger WHERE is_current = 1 ORDER BY created_at ASC, rowid ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def round_get_meta(self, lot_id: str, round_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM round_meta WHERE lot_id = ? AND round_id = ?",
+                (lot_id, round_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def round_list_meta(self, lot_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if lot_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM round_meta ORDER BY lot_id ASC, updated_at ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM round_meta WHERE lot_id = ? ORDER BY updated_at ASC",
+                    (lot_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def round_upsert_meta(
+        self,
+        lot_id: str,
+        round_id: str,
+        status: str,
+        now: float,
+        increment_finalize: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO round_meta(lot_id, round_id, status, finalize_count, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(lot_id, round_id) DO UPDATE SET
+                    status = excluded.status,
+                    updated_at = excluded.updated_at,
+                    finalize_count = round_meta.finalize_count + CASE WHEN ? THEN 1 ELSE 0 END
+                """,
+                (lot_id, round_id, status, 1 if increment_finalize else 0, now, now, 1 if increment_finalize else 0),
+            )
+            self._conn.commit()
+            return self.round_get_meta(lot_id, round_id) or {}
+
+    def round_set_finalized(self, lot_id: str, round_id: str, now: float) -> int:
+        """Mark the round finalized and release all current effective grade revisions."""
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO round_meta(lot_id, round_id, status, finalize_count, created_at, updated_at)
+                VALUES (?, ?, 'FINALIZED', 1, ?, ?)
+                ON CONFLICT(lot_id, round_id) DO UPDATE SET
+                    status = 'FINALIZED',
+                    updated_at = excluded.updated_at,
+                    finalize_count = round_meta.finalize_count + 1
+                """,
+                (lot_id, round_id, now, now),
+            )
+            cur.execute(
+                "UPDATE round_grade_revisions SET release_state = 'RELEASED' "
+                "WHERE lot_id = ? AND round_id = ? AND is_effective = 1",
+                (lot_id, round_id),
+            )
+            updated = cur.rowcount
+            cur.execute(
+                """
+                INSERT INTO audit_events(event_type, lot_id, baseline_version, detail_json, created_at)
+                VALUES ('ROUND_FINALIZED', ?, ?, ?, ?)
+                """,
+                (
+                    lot_id,
+                    self.get_active_baseline().version,
+                    json.dumps({"round_id": round_id, "released_revisions": int(updated or 0)}),
+                    now,
+                ),
+            )
+            self._conn.commit()
+            return int(updated or 0)
+
+    def round_upsert_calibration_count(
+        self,
+        lot_id: str,
+        round_id: str,
+        valid_count: int,
+        record_count: int,
+        now: float,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO round_calibration_counts(lot_id, round_id, valid_count, record_count, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(lot_id, round_id) DO UPDATE SET
+                    valid_count = excluded.valid_count,
+                    record_count = excluded.record_count,
+                    updated_at = excluded.updated_at
+                """,
+                (lot_id, round_id, int(valid_count), int(record_count), now),
+            )
+            self._conn.commit()
+
+    def round_list_calibration_counts(self, lot_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if lot_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM round_calibration_counts ORDER BY lot_id ASC, round_id ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM round_calibration_counts WHERE lot_id = ? ORDER BY round_id ASC",
+                    (lot_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def round_get_grade_row(
+        self,
+        lot_id: str,
+        cell_id: str,
+        round_id: str | None = None,
+        baseline_version: int | None = None,
+        effective_only: bool = True,
+    ) -> dict[str, Any] | None:
+        sql = "SELECT * FROM round_grade_revisions WHERE lot_id = ? AND cell_id = ?"
+        params: list[Any] = [lot_id, cell_id]
+        if round_id is not None:
+            sql += " AND round_id = ?"
+            params.append(round_id)
+        if baseline_version is not None:
+            sql += " AND baseline_version = ?"
+            params.append(baseline_version)
+        if effective_only:
+            sql += " AND is_effective = 1"
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+            return dict(row) if row is not None else None
+
+    def round_get_effective_rows(
+        self,
+        lot_id: str,
+        round_id: str,
+        baseline_version: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Load all current effective grade revisions for one round in a single query."""
+        sql = (
+            "SELECT * FROM round_grade_revisions "
+            "WHERE lot_id = ? AND round_id = ? AND is_effective = 1"
+        )
+        params: list[Any] = [lot_id, round_id]
+        if baseline_version is not None:
+            sql += " AND baseline_version = ?"
+            params.append(baseline_version)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    def round_round_exists(self, lot_id: str, round_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM round_ledger WHERE lot_id = ? AND round_id = ? LIMIT 1",
+                (lot_id, round_id),
+            ).fetchone()
+            return row is not None
+
+    def round_list_grade_rows(
+        self,
+        lot_id: str,
+        round_id: str | None = None,
+        include_revoked: bool = True,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM round_grade_revisions WHERE lot_id = ?"
+        params: list[Any] = [lot_id]
+        if round_id is not None:
+            sql += " AND round_id = ?"
+            params.append(round_id)
+        if not include_revoked:
+            sql += " AND is_effective = 1"
+        sql += " ORDER BY round_id ASC, sequence_no ASC, cell_id ASC, created_at ASC, rowid ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    def round_revoke_for_baseline(
+        self,
+        target_version: int,
+        reason: ArbiterReason = ArbiterReason.INVALIDATED_BY_ROLLBACK,
+    ) -> int:
+        """Revoke effective round revisions bound to a baseline other than target."""
+        with self._lock:
+            cur = self._conn.cursor()
+            rows = cur.execute(
+                "SELECT revision_key, reason_codes_json FROM round_grade_revisions "
+                "WHERE is_effective = 1 AND baseline_version != ?",
+                (target_version,),
+            ).fetchall()
+            for row in rows:
+                reasons = json.loads(str(row["reason_codes_json"]))
+                if reason.value not in reasons:
+                    reasons.append(reason.value)
+                cur.execute(
+                    "UPDATE round_grade_revisions SET is_effective = 0, release_state = 'REVOKED', "
+                    "revoke_reason = ?, reason_codes_json = ? WHERE revision_key = ?",
+                    (reason.value, json.dumps(reasons), str(row["revision_key"])),
+                )
+            self._conn.commit()
+            return len(rows)
+
+    def commit_round_settlement(
+        self,
+        *,
+        lot_id: str,
+        round_id: str,
+        meta_status: str,
+        now: float,
+        grade_rows: list[dict[str, Any]],
+        update_grade_rows: list[dict[str, Any]],
+        new_mirror_decisions: list[GradingDecision],
+        update_mirror_decisions: list[GradingDecision],
+        revoked_mirror_keys: list[tuple[str, ArbiterReason]],
+        audit_events: list[dict[str, Any]],
+        increment_finalize: bool = False,
+        release_all_effective: bool = False,
+    ) -> None:
+        """Commit a round settlement atomically across round revisions and the decision ledger."""
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO round_meta(lot_id, round_id, status, finalize_count, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(lot_id, round_id) DO UPDATE SET
+                    status = excluded.status,
+                    updated_at = excluded.updated_at,
+                    finalize_count = round_meta.finalize_count + CASE WHEN ? THEN 1 ELSE 0 END
+                """,
+                (
+                    lot_id,
+                    round_id,
+                    meta_status,
+                    1 if increment_finalize else 0,
+                    now,
+                    now,
+                    1 if increment_finalize else 0,
+                ),
+            )
+
+            for revision in update_grade_rows:
+                cur.execute(
+                    """
+                    UPDATE round_grade_revisions SET confidence = ?, top_probability = ?,
+                        drift_level = ?, is_ood = ?, tail_preserved = ?, reason_codes_json = ?
+                    WHERE revision_key = ?
+                    """,
+                    (
+                        float(revision["confidence"]),
+                        float(revision["top_probability"]),
+                        str(revision["drift_level"]),
+                        1 if revision.get("is_ood") else 0,
+                        1 if revision.get("tail_preserved") else 0,
+                        json.dumps(list(revision.get("reason_codes", []))),
+                        str(revision["revision_key"]),
+                    ),
+                )
+
+            for revision in grade_rows:
+                prior_key = revision.get("supersedes_key")
+                cur.execute(
+                    "UPDATE round_grade_revisions SET is_effective = 0 "
+                    "WHERE lot_id = ? AND round_id = ? AND cell_id = ? AND baseline_version = ? "
+                    "AND is_effective = 1",
+                    (
+                        lot_id,
+                        round_id,
+                        str(revision["cell_id"]),
+                        int(revision["baseline_version"]),
+                    ),
+                )
+                if prior_key and revision.get("revoke_prior_reason"):
+                    prior_rev_row = cur.execute(
+                        "SELECT reason_codes_json FROM round_grade_revisions WHERE revision_key = ?",
+                        (str(prior_key),),
+                    ).fetchone()
+                    prior_reasons = (
+                        json.loads(str(prior_rev_row["reason_codes_json"]))
+                        if prior_rev_row is not None
+                        else []
+                    )
+                    revoke_code = str(revision["revoke_prior_reason"])
+                    if revoke_code not in prior_reasons:
+                        prior_reasons.append(revoke_code)
+                    cur.execute(
+                        "UPDATE round_grade_revisions SET release_state = 'REVOKED', revoke_reason = ?, "
+                        "reason_codes_json = ? WHERE revision_key = ?",
+                        (revoke_code, json.dumps(prior_reasons), str(prior_key)),
+                    )
+                cur.execute(
+                    """
+                    INSERT INTO round_grade_revisions(
+                        revision_key, lot_id, round_id, cell_id, sequence_no, revision,
+                        baseline_version, grade, release_state, is_effective, supersedes_key,
+                        revoke_reason, confidence, top_probability, drift_level, is_ood,
+                        tail_preserved, reason_codes_json, evidence_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(revision["revision_key"]),
+                        lot_id,
+                        round_id,
+                        str(revision["cell_id"]),
+                        int(revision["sequence_no"]),
+                        int(revision.get("revision", 1)),
+                        int(revision["baseline_version"]),
+                        str(revision["grade"]),
+                        str(revision.get("release_state", "EARLY")),
+                        prior_key,
+                        revision.get("revoke_reason"),
+                        float(revision["confidence"]),
+                        float(revision["top_probability"]),
+                        str(revision["drift_level"]),
+                        1 if revision.get("is_ood") else 0,
+                        1 if revision.get("tail_preserved") else 0,
+                        json.dumps(list(revision.get("reason_codes", []))),
+                        str(revision["evidence_hash"]),
+                        now,
+                    ),
+                )
+
+            if release_all_effective:
+                cur.execute(
+                    "UPDATE round_grade_revisions SET release_state = 'RELEASED' "
+                    "WHERE lot_id = ? AND round_id = ? AND is_effective = 1",
+                    (lot_id, round_id),
+                )
+
+            for key, reason in revoked_mirror_keys:
+                row = cur.execute(
+                    "SELECT reason_codes_json FROM decisions WHERE decision_key = ?", (key,)
+                ).fetchone()
+                reasons = json.loads(str(row["reason_codes_json"])) if row else []
+                if reason.value not in reasons:
+                    reasons.append(reason.value)
+                cur.execute(
+                    "UPDATE decisions SET invalidated = 1, reason_codes_json = ? WHERE decision_key = ?",
+                    (json.dumps(reasons), key),
+                )
+
+            for decision in update_mirror_decisions:
+                cur.execute(
+                    """
+                    UPDATE decisions SET grade = ?, confidence = ?, top_probability = ?, drift_level = ?,
+                        is_ood = ?, tail_preserved = ?, reason_codes_json = ?, invalidated = 0,
+                        grade_state = 'EFFECTIVE'
+                    WHERE decision_key = ?
+                    """,
+                    (
+                        decision.grade.value,
+                        decision.confidence,
+                        decision.top_probability,
+                        decision.drift_level,
+                        1 if decision.is_ood else 0,
+                        1 if decision.tail_preserved else 0,
+                        json.dumps([r.value for r in decision.reason_codes]),
+                        decision.decision_key,
+                    ),
+                )
+
+            for decision in new_mirror_decisions:
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO decisions(
+                        decision_key, lot_id, cell_id, line_id, sequence_no, baseline_version,
+                        grade, confidence, top_probability, drift_level, is_ood,
+                        tail_preserved, invalidated, reason_codes_json, created_at,
+                        round_id, round_revision, grade_state
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        decision.decision_key,
+                        decision.lot_id,
+                        decision.cell_id,
+                        decision.line_id,
+                        decision.sequence_no,
+                        decision.baseline_version,
+                        decision.grade.value,
+                        decision.confidence,
+                        decision.top_probability,
+                        decision.drift_level,
+                        1 if decision.is_ood else 0,
+                        1 if decision.tail_preserved else 0,
+                        1 if decision.invalidated else 0,
+                        json.dumps([r.value for r in decision.reason_codes]),
+                        now,
+                        round_id,
+                        int(getattr(decision, "round_revision", 1) or 1),
+                        "EFFECTIVE",
+                    ),
+                )
+
+            for event in audit_events:
+                cur.execute(
+                    """
+                    INSERT INTO audit_events(event_type, lot_id, baseline_version, detail_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(event["event_type"]),
+                        str(event.get("lot_id", lot_id)),
+                        int(event.get("baseline_version", 0)),
+                        json.dumps(event.get("detail", {}), sort_keys=True),
+                        float(event.get("created_at", now)),
+                    ),
+                )
+            self._conn.commit()
+
+    def mark_round_cell_revoked(
+        self,
+        lot_id: str,
+        round_id: str,
+        cell_id: str,
+        reason: ArbiterReason,
+        now: float,
+    ) -> dict[str, Any] | None:
+        """Explicitly revoke the current effective grade of one cell in a round."""
+        with self._lock:
+            row = self.round_get_grade_row(lot_id, cell_id, round_id=round_id)
+            if row is None:
+                return None
+            cur = self._conn.cursor()
+            reasons = json.loads(str(row["reason_codes_json"]))
+            if reason.value not in reasons:
+                reasons.append(reason.value)
+            cur.execute(
+                "UPDATE round_grade_revisions SET is_effective = 0, release_state = 'REVOKED', "
+                "revoke_reason = ?, reason_codes_json = ? WHERE revision_key = ?",
+                (reason.value, json.dumps(reasons), str(row["revision_key"])),
+            )
+            cur.execute(
+                "UPDATE decisions SET invalidated = 1, reason_codes_json = ? "
+                "WHERE decision_key = ?",
+                (json.dumps(reasons), str(row["revision_key"])),
+            )
+            cur.execute(
+                """
+                INSERT INTO audit_events(event_type, lot_id, baseline_version, detail_json, created_at)
+                VALUES ('ROUND_GRADE_REVOKED', ?, ?, ?, ?)
+                """,
+                (
+                    lot_id,
+                    int(row["baseline_version"]),
+                    json.dumps({"round_id": round_id, "cell_id": cell_id, "reason": reason.value,
+                                "old_grade": row["grade"]}),
+                    now,
+                ),
+            )
+            self._conn.commit()
+            return row
+
+    # ------------------------------------------------------------------
+    # Durable legacy telemetry processing ledger (restart idempotency)
+    # ------------------------------------------------------------------
+
+    def filter_new_processed_telemetry(self, entries: list[dict[str, Any]]) -> list[str]:
+        """Insert unseen processed-record keys and return the keys that were newly recorded."""
+        if not entries:
+            return []
+        keys = [str(e["dedup_key"]) for e in entries]
+        with self._lock:
+            placeholders = ",".join("?" for _ in keys)
+            existing = {
+                str(r["dedup_key"])
+                for r in self._conn.execute(
+                    f"SELECT dedup_key FROM telemetry_processed WHERE dedup_key IN ({placeholders})",
+                    keys,
+                ).fetchall()
+            }
+            new_entries = [e for e in entries if str(e["dedup_key"]) not in existing]
+            self._conn.executemany(
+                """
+                INSERT OR IGNORE INTO telemetry_processed(
+                    dedup_key, lot_id, cell_id, sequence_no, content_hash, retracted,
+                    canonical_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+                """,
+                [
+                    (
+                        str(e["dedup_key"]),
+                        str(e["lot_id"]),
+                        str(e["cell_id"]),
+                        int(e["sequence_no"]),
+                        str(e["content_hash"]),
+                        str(e["canonical_json"]),
+                        float(e["created_at"]),
+                    )
+                    for e in new_entries
+                ],
+            )
+            self._conn.commit()
+            return [str(e["dedup_key"]) for e in new_entries]
+
+    def mark_processed_telemetry_retracted(self, lot_id: str, cell_id: str, sequence_no: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE telemetry_processed SET retracted = 1 "
+                "WHERE lot_id = ? AND cell_id = ? AND sequence_no = ?",
+                (lot_id, cell_id, int(sequence_no)),
+            )
+            self._conn.commit()
+
+    def list_processed_telemetry(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM telemetry_processed ORDER BY created_at ASC, rowid ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
 
 
 def run_pipeline_benchmark(items: int = 1500, batch_size: int = 50, seed: int = 42) -> BenchMetrics:

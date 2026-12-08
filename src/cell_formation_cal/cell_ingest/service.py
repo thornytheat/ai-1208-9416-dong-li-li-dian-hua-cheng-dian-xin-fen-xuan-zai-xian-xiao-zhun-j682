@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import replace
+import hashlib
+import json
 import math
 from typing import Any
 
@@ -161,6 +164,77 @@ def parse_channel_reading(channel_name: str, raw_value: Any, raw_unit: str | Non
     )
 
 
+def canonical_record_to_dict(record: CanonicalCellRecord) -> dict[str, Any]:
+    """Serialize a canonical record into a JSON-safe, reconstruction-friendly dict."""
+    channels = {
+        "ir": record.ir_channel,
+        "ocv": record.ocv_channel,
+        "cap": record.cap_channel,
+        "temp": record.temp_channel,
+    }
+    return {
+        "cell_id": record.cell_id,
+        "lot_id": record.lot_id,
+        "line_id": record.line_id,
+        "event_ts": record.event_ts,
+        "sequence_no": record.sequence_no,
+        "status": record.status.value,
+        "retracted": record.retracted,
+        "error_codes": [code.value for code in record.error_codes],
+        "channels": [
+            {
+                "name": name,
+                "value": ch.value,
+                "state": ch.state.value,
+                "raw_unit": ch.raw_unit,
+                "canonical_unit": ch.canonical_unit,
+                "error_code": ch.error_code.value if ch.error_code is not None else None,
+            }
+            for name, ch in channels.items()
+        ],
+    }
+
+
+def canonical_record_from_dict(data: dict[str, Any]) -> CanonicalCellRecord:
+    """Rebuild a CanonicalCellRecord from :func:`canonical_record_to_dict` output."""
+    channel_by_name: dict[str, ChannelReading] = {}
+    for chd in data.get("channels", []):
+        error_value = chd.get("error_code")
+        channel_by_name[str(chd["name"])] = ChannelReading(
+            value=chd.get("value"),
+            state=ChannelState(str(chd["state"])),
+            raw_unit=str(chd.get("raw_unit", "")),
+            canonical_unit=str(chd.get("canonical_unit", "")),
+            error_code=IngestErrorCode(error_value) if error_value else None,
+        )
+    return CanonicalCellRecord(
+        cell_id=str(data["cell_id"]),
+        lot_id=str(data["lot_id"]),
+        line_id=str(data.get("line_id", "LINE-A")),
+        event_ts=float(data.get("event_ts", 0.0)),
+        sequence_no=int(data.get("sequence_no", 0)),
+        ir_channel=channel_by_name["ir"],
+        ocv_channel=channel_by_name["ocv"],
+        cap_channel=channel_by_name["cap"],
+        temp_channel=channel_by_name["temp"],
+        status=IngestStatus(str(data.get("status", IngestStatus.ACCEPTED.value))),
+        retracted=bool(data.get("retracted", False)),
+        error_codes=tuple(IngestErrorCode(code) for code in data.get("error_codes", [])),
+    )
+
+
+def canonical_record_fingerprint(record: CanonicalCellRecord) -> str:
+    """Stable content hash over normalized evidence; identical retries hash alike."""
+    payload = canonical_record_to_dict(record)
+    # Status/retraction are processing state, not measurement evidence; keep the
+    # fingerprint focused on identity + normalized channel evidence.
+    payload.pop("status", None)
+    payload.pop("retracted", None)
+    payload.pop("error_codes", None)
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 class CellTelemetryIngestor:
     """Stateful bounded ingestor handling out-of-order, late, duplicate, and faulty cell streams."""
 
@@ -230,8 +304,13 @@ class CellTelemetryIngestor:
             self._dedup_keys.popitem(last=False)
         return False
 
-    def ingest_record(self, raw: dict[str, Any], default_lot_id: str | None = None) -> tuple[CanonicalCellRecord, int]:
-        """Ingest one raw payload, returning the canonical record and count of overflow evictions."""
+    def parse_record(self, raw: dict[str, Any], default_lot_id: str | None = None) -> CanonicalCellRecord:
+        """Parse one raw payload into a canonical record without dedup/watermark/buffer side effects.
+
+        The round/supplement settlement engine uses this so corrected re-reports sharing a
+        cell/sequence identity are parsed as new evidence revisions instead of being swallowed
+        by the streaming ingestor's process-local duplicate window.
+        """
         cell_id = str(raw.get("cell_id") or "").strip()
         lot_id = str(raw.get("lot_id") or default_lot_id or "").strip()
         line_id = str(raw.get("line_id") or "LINE-A").strip() or "LINE-A"
@@ -261,9 +340,10 @@ class CellTelemetryIngestor:
             if ch.error_code is not None:
                 errors.append(ch.error_code)
 
-        if not cell_id or not lot_id or not math.isfinite(event_ts) or sequence_no < 0:
+        identity_invalid = not cell_id or not lot_id or not math.isfinite(event_ts) or sequence_no < 0
+        if identity_invalid:
             errors.append(IngestErrorCode.MISSING_IDENTITY)
-            rec = CanonicalCellRecord(
+            return CanonicalCellRecord(
                 cell_id=cell_id or "UNKNOWN",
                 lot_id=lot_id or "UNKNOWN",
                 line_id=line_id,
@@ -276,56 +356,13 @@ class CellTelemetryIngestor:
                 status=IngestStatus.QUARANTINED,
                 error_codes=tuple(errors),
             )
-            return rec, 0
 
-        dedup_key = (lot_id, cell_id, sequence_no)
-        if self._remember_dedup(dedup_key, event_ts):
-            rec = CanonicalCellRecord(
-                cell_id=cell_id,
-                lot_id=lot_id,
-                line_id=line_id,
-                event_ts=event_ts,
-                sequence_no=sequence_no,
-                ir_channel=ir_ch,
-                ocv_channel=ocv_ch,
-                cap_channel=cap_ch,
-                temp_channel=temp_ch,
-                status=IngestStatus.DUPLICATE,
-                error_codes=tuple(errors),
-            )
-            return rec, 0
-
-        current_wm = self._watermarks.get(lot_id)
-        if current_wm is None:
-            self._watermarks[lot_id] = event_ts
-            status = IngestStatus.ACCEPTED
-        elif event_ts >= current_wm:
-            self._watermarks[lot_id] = event_ts
-            status = IngestStatus.ACCEPTED
-        elif current_wm - event_ts <= self._policy.max_lateness_seconds:
-            status = IngestStatus.LATE_ACCEPTED
-        else:
-            errors.append(IngestErrorCode.WATERMARK_EXCEEDED)
-            rec = CanonicalCellRecord(
-                cell_id=cell_id,
-                lot_id=lot_id,
-                line_id=line_id,
-                event_ts=event_ts,
-                sequence_no=sequence_no,
-                ir_channel=ir_ch,
-                ocv_channel=ocv_ch,
-                cap_channel=cap_ch,
-                temp_channel=temp_ch,
-                status=IngestStatus.DROPPED_TOO_LATE,
-                error_codes=tuple(errors),
-            )
-            return rec, 0
-
-        if any(ch.state != ChannelState.VALID for ch in (ir_ch, ocv_ch, cap_ch, temp_ch)):
-            status = IngestStatus.QUARANTINED
-
-        evicted = self._evict_if_needed()
-        rec = CanonicalCellRecord(
+        status = (
+            IngestStatus.QUARANTINED
+            if any(ch.state != ChannelState.VALID for ch in (ir_ch, ocv_ch, cap_ch, temp_ch))
+            else IngestStatus.ACCEPTED
+        )
+        return CanonicalCellRecord(
             cell_id=cell_id,
             lot_id=lot_id,
             line_id=line_id,
@@ -338,6 +375,46 @@ class CellTelemetryIngestor:
             status=status,
             error_codes=tuple(errors),
         )
+
+    def ingest_record(self, raw: dict[str, Any], default_lot_id: str | None = None) -> tuple[CanonicalCellRecord, int]:
+        """Ingest one raw payload, returning the canonical record and count of overflow evictions."""
+        parsed = self.parse_record(raw, default_lot_id=default_lot_id)
+        if IngestErrorCode.MISSING_IDENTITY in parsed.error_codes:
+            return parsed, 0
+
+        cell_id = parsed.cell_id
+        lot_id = parsed.lot_id
+        event_ts = parsed.event_ts
+        sequence_no = parsed.sequence_no
+
+        dedup_key = (lot_id, cell_id, sequence_no)
+        if self._remember_dedup(dedup_key, event_ts):
+            return replace(parsed, status=IngestStatus.DUPLICATE), 0
+
+        current_wm = self._watermarks.get(lot_id)
+        if current_wm is None:
+            self._watermarks[lot_id] = event_ts
+            status = IngestStatus.ACCEPTED
+        elif event_ts >= current_wm:
+            self._watermarks[lot_id] = event_ts
+            status = IngestStatus.ACCEPTED
+        elif current_wm - event_ts <= self._policy.max_lateness_seconds:
+            status = IngestStatus.LATE_ACCEPTED
+        else:
+            return replace(
+                parsed,
+                status=IngestStatus.DROPPED_TOO_LATE,
+                error_codes=parsed.error_codes + (IngestErrorCode.WATERMARK_EXCEEDED,),
+            ), 0
+
+        if any(
+            ch.state != ChannelState.VALID
+            for ch in (parsed.ir_channel, parsed.ocv_channel, parsed.cap_channel, parsed.temp_channel)
+        ):
+            status = IngestStatus.QUARANTINED
+
+        evicted = self._evict_if_needed()
+        rec = replace(parsed, status=status)
         lot_buf = self._buffers.setdefault(lot_id, OrderedDict())
         lot_buf[cell_id] = rec
         lot_buf.move_to_end(cell_id)

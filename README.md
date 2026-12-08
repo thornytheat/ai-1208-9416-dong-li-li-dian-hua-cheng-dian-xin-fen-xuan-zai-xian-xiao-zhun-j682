@@ -19,7 +19,8 @@ Power battery formation and grading stations emit continuous cell measurements f
 - `src/cell_formation_cal/grade_calibrator`: Numerically stable grade probability scoring, confidence estimation, and out-of-distribution detection.
 - `src/cell_formation_cal/lot_drift`: Sliding-window lot distribution shift monitor emitting graded drift alerts.
 - `src/cell_formation_cal/binning_arbiter`: Idempotent cell grade decision engine balancing lot drift holdback and high-margin cell retention.
-- `src/cell_formation_cal/cell_registry`: SQLite WAL baseline/decision store with optimistic version locking, rollback invalidation, benchmark runner, and stress check suite.
+- `src/cell_formation_cal/round_supplement`: Round-scoped supplementary report ledger with chunk-invariant deterministic settlement, per-cell effective grade queries, conflict-driven grade revocation, concurrent round isolation, and restart-rebuildable calibration counts (plus `round_settlement`/`round_ledger`/`supplement` compatibility modules and the `fault-replay` CLI probe).
+- `src/cell_formation_cal/cell_registry`: SQLite WAL baseline/decision store with optimistic version locking, rollback invalidation, round ledger/revision tables, durable processed-telemetry ledger, benchmark runner, and stress check suite.
 
 ## Quick Start
 
@@ -35,6 +36,7 @@ Run CLI commands:
 PYTHONPATH=src python3 -m cell_formation_cal.cli demo
 PYTHONPATH=src python3 -m cell_formation_cal.cli bench --items 1500
 PYTHONPATH=src python3 -m cell_formation_cal.cli fuzz --seed 42
+PYTHONPATH=src python3 -m cell_formation_cal.cli fault-replay --items 24
 PYTHONPATH=src python3 -m cell_formation_cal.cli serve --host 0.0.0.0 --port 8000
 ```
 
