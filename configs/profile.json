@@ -1,0 +1,54 @@
+{
+  "plant_id": "PLANT-HF-02",
+  "default_baseline_name": "lfp-280ah-formation-v1",
+  "canonical_units": {
+    "internal_resistance": "mOhm",
+    "open_circuit_voltage": "V",
+    "capacity": "Ah",
+    "ambient_temp_c": "C"
+  },
+  "buffer_policy": {
+    "max_buffered_records": 4096,
+    "max_lateness_seconds": 600,
+    "dedup_window_size": 8192
+  },
+  "plant_priors": {
+    "ir_mohm_mean": 0.245,
+    "ir_mohm_std": 0.018,
+    "ocv_v_mean": 3.295,
+    "ocv_v_std": 0.012,
+    "cap_ah_mean": 282.5,
+    "cap_ah_std": 2.4,
+    "prior_strength": 16.0
+  },
+  "line_profiles": {
+    "LINE-A": {
+      "temp_ref_c": 25.0,
+      "ir_temp_coeff": 0.0012,
+      "ocv_temp_coeff": -0.0004,
+      "cap_temp_coeff": 0.08,
+      "default_ir_unit": "mOhm",
+      "default_ocv_unit": "V",
+      "default_cap_unit": "Ah"
+    },
+    "LINE-B": {
+      "temp_ref_c": 25.0,
+      "ir_temp_coeff": 0.0015,
+      "ocv_temp_coeff": -0.0005,
+      "cap_temp_coeff": 0.11,
+      "default_ir_unit": "Ohm",
+      "default_ocv_unit": "mV",
+      "default_cap_unit": "mAh"
+    }
+  },
+  "grading_thresholds": {
+    "a_plus_min_prob": 0.86,
+    "a_min_prob": 0.68,
+    "b_min_prob": 0.45,
+    "ood_z_threshold": 4.2,
+    "tail_guard_min_prob": 0.91,
+    "drift_watch": 0.12,
+    "drift_warning": 0.24,
+    "drift_critical": 0.40
+  }
+}

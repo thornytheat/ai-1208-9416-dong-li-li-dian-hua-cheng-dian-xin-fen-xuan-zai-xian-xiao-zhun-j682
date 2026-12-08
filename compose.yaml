@@ -1,0 +1,21 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18315:8000"
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"
+      APP_DATA_DIR: /tmp/cell_formation_cal_data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).read()"
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s

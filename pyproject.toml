@@ -1,0 +1,18 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cell-formation-cal"
+version = "1.0.0"
+description = "Online calibration and scale-shift resilient grading service for lithium-ion battery cell formation lines"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+cell-formation-cal = "cell_formation_cal.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
